@@ -93,28 +93,28 @@ def _load_llm():
     m = S["models"]["llm"]; t = time.time()
     try:
         import torch; from transformers import AutoTokenizer, AutoModelForCausalLM
-        if not S["cuda"]: raise RuntimeError("No CUDA GPU in this runtime. In Colab: Runtime > Change runtime type > T4 GPU, then restart.")
+        device = "cuda:0" if S["cuda"] else "cpu"
         vram = S["vram_gb"]
         ladder = [MODEL_NAME] if MODEL_NAME else (["Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-3B-Instruct"] if vram >= 22 else ["Qwen/Qwen2.5-3B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"] if vram >= 8 else ["Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-0.5B-Instruct"])
-        last = None; dt = torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16      # T4 (7.5) has no real bf16: is_bf16_supported() says True by emulation, which is slow and can produce garbage
+        last = None; dt = (torch.bfloat16 if torch.cuda.get_device_capability(0)[0] >= 8 else torch.float16) if S["cuda"] else torch.float32      # T4 (7.5) has no real bf16: is_bf16_supported() says True by emulation, which is slow and can produce garbage
         for name in ladder:
             try:
                 m.update(state="downloading", name=name, err=None); path = _download(name, m)
                 m.update(state="loading"); tok = AutoTokenizer.from_pretrained(path)
-                mdl = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dt, device_map={"": 0}, low_cpu_mem_usage=True).eval(); _M["llm"], _M["tok"] = mdl, tok
+                mdl = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dt, device_map={"": "cuda:0" if S["cuda"] else "cpu"}, low_cpu_mem_usage=True).eval(); _M["llm"], _M["tok"] = mdl, tok
                 m.update(state="warming")
                 def _ok(mm):
-                    pr = tok.apply_chat_template([{"role": "user", "content": "Reply in one short sentence: what is the capital of France?"}], tokenize=False, add_generation_prompt=True); e = tok(pr, return_tensors="pt").to("cuda:0")
+                    pr = tok.apply_chat_template([{"role": "user", "content": "Reply in one short sentence: what is the capital of France?"}], tokenize=False, add_generation_prompt=True); e = tok(pr, return_tensors="pt").to("cuda:0" if S["cuda"] else "cpu")
                     with torch.inference_mode(): o = mm.generate(**e, max_new_tokens=14, do_sample=False)
                     return "paris" in tok.decode(o[0][e["input_ids"].shape[1]:], skip_special_tokens=True).lower()
                 if not _ok(mdl) and dt != torch.float32:          # the half-precision output was not sane: reload in float32 (slower but correct)
-                    m.update(state="loading", err="half precision gave bad text; reloading in float32"); del mdl; torch.cuda.empty_cache(); dt = torch.float32
-                    mdl = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dt, device_map={"": 0}, low_cpu_mem_usage=True).eval(); _M["llm"] = mdl; m.update(state="warming", err=None)
-                m.update(state="ready", device="cuda:0", sec=round(time.time() - t, 1), err=None, quant=str(dt).replace("torch.", ""))
+                    m.update(state="loading", err="half precision gave bad text; reloading in float32"); del mdl; (torch.cuda.empty_cache() if S["cuda"] else None); dt = torch.float32
+                    mdl = AutoModelForCausalLM.from_pretrained(path, torch_dtype=dt, device_map={"": "cuda:0" if S["cuda"] else "cpu"}, low_cpu_mem_usage=True).eval(); _M["llm"] = mdl; m.update(state="warming", err=None)
+                m.update(state="ready", device="cuda:0" if S["cuda"] else "cpu", sec=round(time.time() - t, 1), err=None, quant=str(dt).replace("torch.", ""))
                 threading.Thread(target=_load_draft, args=(name, path, tok, dt), daemon=True).start(); return
             except Exception as e:
                 last = e; _M["llm"] = None; m.update(err=f"{name}: {str(e)[:200]}")
-                try: torch.cuda.empty_cache()
+                try: (torch.cuda.empty_cache() if S["cuda"] else None)
                 except Exception: pass
         raise last or RuntimeError("no model loaded")
     except Exception as e: m.update(state="failed", err=str(e)[:300])
@@ -127,16 +127,16 @@ def _load_draft(name, path, tok, dt):
         if not ("Qwen2.5-3B" in name and S["vram_gb"] >= 8): D.update(state="off", err="only used with the 3B model"); return
         from transformers import AutoModelForCausalLM
         dn = "Qwen/Qwen2.5-0.5B-Instruct"; D.update(state="loading", name=dn); dp = _download(dn, {})
-        dm = AutoModelForCausalLM.from_pretrained(dp, torch_dtype=dt, device_map={"": 0}, low_cpu_mem_usage=True).eval(); mdl = _M["llm"]
-        pr = tok.apply_chat_template([{"role": "user", "content": "List three tips for keeping stock levels healthy in a retail outlet."}], tokenize=False, add_generation_prompt=True); e = tok(pr, return_tensors="pt").to("cuda:0")
+        dm = AutoModelForCausalLM.from_pretrained(dp, torch_dtype=dt, device_map={"": "cuda:0" if S["cuda"] else "cpu"}, low_cpu_mem_usage=True).eval(); mdl = _M["llm"]
+        pr = tok.apply_chat_template([{"role": "user", "content": "List three tips for keeping stock levels healthy in a retail outlet."}], tokenize=False, add_generation_prompt=True); e = tok(pr, return_tensors="pt").to("cuda:0" if S["cuda"] else "cpu")
         def run(**kw):
-            torch.cuda.synchronize(); t0 = time.time()
+            (torch.cuda.synchronize() if S["cuda"] else None); t0 = time.time()
             with _GEN, torch.inference_mode(): o = mdl.generate(**e, max_new_tokens=48, do_sample=False, pad_token_id=tok.eos_token_id, **kw)
-            torch.cuda.synchronize(); return time.time() - t0, tok.decode(o[0][e["input_ids"].shape[1]:], skip_special_tokens=True)
+            (torch.cuda.synchronize() if S["cuda"] else None); return time.time() - t0, tok.decode(o[0][e["input_ids"].shape[1]:], skip_special_tokens=True)
         run(); run(assistant_model=dm)                                   # warm both paths
         t1, a1 = run(); t2, a2 = run(assistant_model=dm); sp = t1 / max(t2, 1e-3)
         if sp >= 1.15 and len(a2.strip()) > 20 and a2.strip()[:30] == a1.strip()[:30]: _M["draft"] = dm; D.update(state="ready", speedup=round(sp, 2), err=None)
-        else: del dm; torch.cuda.empty_cache(); D.update(state="off", speedup=round(sp, 2), err="not faster on this GPU, so it is not used")
+        else: del dm; (torch.cuda.empty_cache() if S["cuda"] else None); D.update(state="off", speedup=round(sp, 2), err="not faster on this GPU, so it is not used")
     except Exception as ex: _M["draft"] = None; D.update(state="off", err=str(ex)[:200])
 def start():
     """Called once at server start. NLLB + embeddings load in one thread, the LLM download/load runs in parallel, so the UI is usable immediately."""

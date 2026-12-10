@@ -14,3 +14,12 @@ requests
 httpx
 matplotlib
 Pillow>=10,<13
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+transformers==5.27.0
+sentence-transformers==6.3.0
+sentencepiece
+accelerate
+safetensors
+huggingface-hub
+
